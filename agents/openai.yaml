@@ -1,0 +1,4 @@
+interface:
+  display_name: "CNKI Literature Download"
+  short_description: "CNKI queue search, PDF download, and logging"
+  default_prompt: "Use $cnki-literature-download to continue a CNKI PDF download queue, update Excel/JSON status, and record successes and failures."
