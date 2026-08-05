@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -12,6 +13,13 @@ from openpyxl import load_workbook
 
 
 PDF_HEADER = b"%PDF-"
+HEADER_CANDIDATES = {
+    "seq": ("队列序号", "序号", "下载序号"),
+    "status": ("状态", "下载状态"),
+    "title": ("题目", "论文题目", "篇名"),
+    "note": ("备注", "下载备注", "说明"),
+    "pdf_path": ("PDF路径", "PDF文件路径", "目标路径"),
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -29,16 +37,34 @@ def has_pdf_header(path: Path) -> bool:
         return file.read(len(PDF_HEADER)) == PDF_HEADER
 
 
-def pdf_sequences(target_dir: Path) -> tuple[list[int], list[str], list[str], list[str], list[int]]:
-    seqs: list[int] = []
+def find_column(headers: list[object], candidates: tuple[str, ...], required: bool = True) -> int | None:
+    normalized = [str(value).strip() if value is not None else "" for value in headers]
+    for candidate in candidates:
+        if candidate in normalized:
+            return normalized.index(candidate) + 1
+    if required:
+        raise ValueError(f"Missing queue column; expected one of: {', '.join(candidates)}")
+    return None
+
+
+def as_sequence(value: object) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def pdf_sequences(target_dir: Path) -> tuple[dict[int, list[str]], list[str], list[str], list[str], list[int]]:
+    seq_files: dict[int, list[str]] = {}
     bad_names: list[str] = []
     bad_headers: list[str] = []
     zero_byte_files: list[str] = []
     sizes: list[int] = []
     for path in sorted(target_dir.glob("*.pdf")):
-        try:
-            seqs.append(int(path.name.split("_", 1)[0]))
-        except Exception:
+        match = re.match(r"^(\d+)_", path.name)
+        if match:
+            seq_files.setdefault(int(match.group(1)), []).append(path.name)
+        else:
             bad_names.append(path.name)
         size = path.stat().st_size
         sizes.append(size)
@@ -46,7 +72,7 @@ def pdf_sequences(target_dir: Path) -> tuple[list[int], list[str], list[str], li
             zero_byte_files.append(path.name)
         elif not has_pdf_header(path):
             bad_headers.append(path.name)
-    return seqs, bad_names, bad_headers, zero_byte_files, sizes
+    return seq_files, bad_names, bad_headers, zero_byte_files, sizes
 
 
 def main() -> int:
@@ -60,38 +86,70 @@ def main() -> int:
 
     wb = load_workbook(queue, data_only=True)
     ws = wb[args.sheet] if args.sheet else wb.active
+    headers = [ws.cell(1, col).value for col in range(1, ws.max_column + 1)]
+    seq_col = find_column(headers, HEADER_CANDIDATES["seq"])
+    status_col = find_column(headers, HEADER_CANDIDATES["status"])
+    title_col = find_column(headers, HEADER_CANDIDATES["title"])
+    note_col = find_column(headers, HEADER_CANDIDATES["note"], required=False)
+    pdf_path_col = find_column(headers, HEADER_CANDIDATES["pdf_path"], required=False)
     rows = []
     for row in range(2, ws.max_row + 1):
+        seq = as_sequence(ws.cell(row, seq_col).value)
+        if seq is None or seq < args.min_seq or (args.max_seq and seq > args.max_seq):
+            continue
         rows.append(
             {
-                "seq": ws.cell(row, 1).value,
-                "status": ws.cell(row, 2).value,
-                "title": ws.cell(row, 5).value,
-                "note": ws.cell(row, 11).value,
+                "seq": seq,
+                "status": str(ws.cell(row, status_col).value or "").strip(),
+                "title": ws.cell(row, title_col).value,
+                "note": ws.cell(row, note_col).value if note_col else None,
+                "pdf_path": ws.cell(row, pdf_path_col).value if pdf_path_col else None,
             }
         )
+    wb.close()
 
-    max_seq = args.max_seq or max(int(r["seq"]) for r in rows if isinstance(r["seq"], int))
-    seqs, bad_names, bad_headers, zero_byte_files, sizes = pdf_sequences(target_dir)
-    expected = list(range(args.min_seq, max_seq + 1))
-    missing = [seq for seq in expected if seq not in seqs]
+    seq_files, bad_names, bad_headers, zero_byte_files, sizes = pdf_sequences(target_dir)
+    scoped_seq_files = {
+        seq: names
+        for seq, names in seq_files.items()
+        if seq >= args.min_seq and (not args.max_seq or seq <= args.max_seq)
+    }
+    actual_sequences = set(scoped_seq_files)
+    downloaded_sequences = {row["seq"] for row in rows if row["status"].startswith("已下载")}
+    missing_downloaded = sorted(downloaded_sequences - actual_sequences)
+    unexpected = sorted(actual_sequences - downloaded_sequences)
+    duplicates = {str(seq): names for seq, names in scoped_seq_files.items() if len(names) > 1}
+    missing_recorded_paths = [
+        {"seq": row["seq"], "path": row["pdf_path"]}
+        for row in rows
+        if row["status"].startswith("已下载") and row["pdf_path"] and not Path(str(row["pdf_path"])).exists()
+    ]
 
     summary = {
         "queue": str(queue),
         "target_dir": str(target_dir),
-        "pdf_count": len(seqs),
-        "pdf_sequences": seqs,
-        "missing_pdf_sequences": missing,
+        "queue_rows_in_scope": len(rows),
+        "pdf_count": sum(len(names) for names in scoped_seq_files.values()),
+        "pdf_sequences": sorted(actual_sequences),
+        "missing_downloaded_pdf_sequences": missing_downloaded,
+        "missing_pdf_sequences": missing_downloaded,
+        "unexpected_pdf_sequences": unexpected,
+        "duplicate_pdf_sequences": duplicates,
+        "missing_recorded_pdf_paths": missing_recorded_paths,
         "bad_pdf_names": bad_names,
         "bad_pdf_headers": bad_headers,
         "zero_byte_pdfs": zero_byte_files,
         "pdf_size_min": min(sizes) if sizes else None,
         "pdf_size_max": max(sizes) if sizes else None,
         "status_counts": dict(Counter(r["status"] for r in rows)),
-        "pending_rows": [r for r in rows if r["status"] == "待下载"],
+        "pending_rows": [r for r in rows if r["status"] in {"", "待下载"}],
+        "no_pdf_rows": [r for r in rows if r["status"].startswith("未下载(无PDF)")],
+        "excluded_rows": [r for r in rows if r["status"].startswith("排除")],
+        "retryable_rows": [r for r in rows if "待重试" in r["status"] or r["status"].startswith("下载失败")],
         "non_pdf_rows": [r for r in rows if r["status"] != "已下载(PDF)"],
     }
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    # Keep stdout ASCII-safe for Windows PowerShell pipelines; JSON consumers restore Unicode.
+    print(json.dumps(summary, ensure_ascii=True, indent=2))
     return 0
 
 

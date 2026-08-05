@@ -21,6 +21,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--downloads", default=str(Path.home() / "Downloads"), help="Downloads directory")
     parser.add_argument("--target-dir", required=True, help="Destination PDF directory")
     parser.add_argument("--seq", required=True, type=int)
+    parser.add_argument("--seq-width", type=int, default=4, help="Zero-padding width for the queue sequence")
+    parser.add_argument("--cnid", default="", help="Optional CNKI queue identifier included after the sequence")
     parser.add_argument("--journal", required=True)
     parser.add_argument("--year", required=True)
     parser.add_argument("--title", required=True)
@@ -124,14 +126,31 @@ def main() -> int:
     target_dir.mkdir(parents=True, exist_ok=True)
 
     source = wait_for_stable_pdf(downloads, args.must_contain, args.wait, args.interval)
-    dest_name = args.dest_name or (
-        f"{args.seq:02d}_{sanitize_filename_part(args.journal)}_{args.year}_{sanitize_filename_part(args.title)}.pdf"
-    )
+    if args.seq_width < 1:
+        raise ValueError("--seq-width must be positive")
+    seq_part = f"{args.seq:0{args.seq_width}d}"
+    if args.cnid:
+        default_parts = [
+            seq_part,
+            sanitize_filename_part(args.cnid),
+            sanitize_filename_part(str(args.year)),
+            sanitize_filename_part(args.journal),
+            sanitize_filename_part(args.title),
+        ]
+    else:
+        default_parts = [
+            seq_part,
+            sanitize_filename_part(args.journal),
+            sanitize_filename_part(str(args.year)),
+            sanitize_filename_part(args.title),
+        ]
+    dest_name = args.dest_name or "_".join(default_parts) + ".pdf"
     if not dest_name.lower().endswith(".pdf"):
         dest_name += ".pdf"
     dest = target_dir / dest_name
     result = move_verified(source, dest, args.overwrite)
-    print(json.dumps({"source": str(source), "dest": str(dest), **result}, ensure_ascii=False))
+    # Keep stdout ASCII-safe for Windows PowerShell pipelines; paths remain Unicode after JSON parsing.
+    print(json.dumps({"source": str(source), "dest": str(dest), **result}, ensure_ascii=True))
     return 0
 
 
