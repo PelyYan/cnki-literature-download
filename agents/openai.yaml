@@ -1,4 +1,4 @@
 interface:
   display_name: "CNKI Literature Download"
-  short_description: "CNKI queue search, PDF download, and logging"
-  default_prompt: "Use $cnki-literature-download to continue a CNKI PDF download queue, update Excel/JSON status, and record successes and failures."
+  short_description: "Verified CNKI PDF batches with queue tracking"
+  default_prompt: "Use $cnki-literature-download to download verified CNKI PDFs in Chrome, keep search options controlled, and sync the queue and log."
