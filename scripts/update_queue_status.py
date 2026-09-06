@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Update a CNKI download queue row and regenerate JSON."""
+"""Update CNKI queue rows in one save and regenerate JSON."""
 
 from __future__ import annotations
 
@@ -21,12 +21,19 @@ HEADER_CANDIDATES = {
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--queue", required=True, help="Path to the Excel queue workbook")
-    parser.add_argument("--seq", required=True, type=int, help="Queue sequence number")
-    parser.add_argument("--status", required=True, help="Status text to write")
+    parser.add_argument("--seq", type=int, help="Queue sequence number (single-row compatibility)")
+    parser.add_argument("--updates", help="UTF-8 JSON array of {seq, status, note} records; one workbook save per batch")
+    parser.add_argument("--status", help="Status text to write")
     parser.add_argument("--note", default="", help="Remark text to write")
     parser.add_argument("--json-out", default="", help="JSON backup path; default next to workbook")
     parser.add_argument("--sheet", default="", help="Worksheet name; default active sheet")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.updates:
+        if args.seq is not None or args.status is not None or args.note:
+            parser.error("--updates cannot be combined with --seq/--status/--note")
+    elif args.seq is None or args.status is None:
+        parser.error("provide --updates or both --seq and --status")
+    return args
 
 
 def find_column(headers: list[object], candidates: tuple[str, ...], label: str) -> int:
@@ -59,17 +66,32 @@ def main() -> int:
     status_col = find_column(headers, HEADER_CANDIDATES["status"], "status")
     note_col = find_column(headers, HEADER_CANDIDATES["note"], "note")
 
-    target_row = None
-    for row in range(2, ws.max_row + 1):
-        if same_sequence(ws.cell(row, seq_col).value, args.seq):
-            target_row = row
-            break
-    if target_row is None:
-        raise ValueError(f"Sequence not found: {args.seq}")
-
-    changed = ws.cell(target_row, status_col).value != args.status or ws.cell(target_row, note_col).value != args.note
-    ws.cell(target_row, status_col).value = args.status
-    ws.cell(target_row, note_col).value = args.note
+    updates = json.loads(Path(args.updates).read_text(encoding="utf-8-sig")) if args.updates else [
+        {"seq": args.seq, "status": args.status, "note": args.note}
+    ]
+    if not isinstance(updates, list) or not updates:
+        raise ValueError("Updates must be a non-empty JSON array")
+    targets = []
+    seen = set()
+    for item in updates:
+        if not isinstance(item, dict) or type(item.get("seq")) is not int or not isinstance(item.get("status"), str):
+            raise ValueError("Each update needs an integer seq and string status")
+        seq = item["seq"]
+        if seq in seen:
+            raise ValueError(f"Duplicate update sequence: {seq}")
+        seen.add(seq)
+        matches = [row for row in range(2, ws.max_row + 1) if same_sequence(ws.cell(row, seq_col).value, seq)]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one queue row for sequence {seq}; found {len(matches)}")
+        note = item.get("note", "")
+        if not isinstance(note, str):
+            raise ValueError("Update note must be a string")
+        targets.append((matches[0], item["status"], note))
+    changed = False
+    for row, status, note in targets:
+        changed |= ws.cell(row, status_col).value != status or (ws.cell(row, note_col).value or "") != note
+        ws.cell(row, status_col).value = status
+        ws.cell(row, note_col).value = note
     if changed:
         temp_queue = queue.with_name(f".{queue.stem}.tmp{queue.suffix}")
         wb.save(temp_queue)
@@ -94,7 +116,7 @@ def main() -> int:
 
     print(
         json.dumps(
-            {"updated_seq": args.seq, "changed": changed, "queue": str(queue), "json_out": str(json_out)},
+            {"updated_seq": args.seq, "updated_sequences": [item["seq"] for item in updates], "changed": changed, "queue": str(queue), "json_out": str(json_out)},
             ensure_ascii=True,
         )
     )

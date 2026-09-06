@@ -29,6 +29,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sheet", default="", help="Worksheet name; default active sheet")
     parser.add_argument("--min-seq", type=int, default=1)
     parser.add_argument("--max-seq", type=int, default=0, help="Default: max sequence in workbook")
+    parser.add_argument("--check-readable", action="store_true", help="End-of-run basic PDF parsing; no rendering/OCR and no guarantee of complete integrity")
     return parser.parse_args()
 
 
@@ -73,6 +74,26 @@ def pdf_sequences(target_dir: Path) -> tuple[dict[int, list[str]], list[str], li
         elif not has_pdf_header(path):
             bad_headers.append(path.name)
     return seq_files, bad_names, bad_headers, zero_byte_files, sizes
+
+
+def check_readability(paths: list[Path]) -> tuple[list[dict[str, str]], int]:
+    """Read page structure only; this does not validate all content streams/images."""
+    from pypdf import PdfReader
+
+    failures = []
+    checked = 0
+    for path in paths:
+        checked += 1
+        try:
+            with path.open("rb") as stream:
+                reader = PdfReader(stream)
+                if reader.is_encrypted and not reader.decrypt(""):
+                    raise ValueError("Password required")
+                if len(reader.pages) < 1:
+                    raise ValueError("No readable pages")
+        except Exception as exc:
+            failures.append({"file": path.name, "reason": f"{type(exc).__name__}: {exc}"})
+    return failures, checked
 
 
 def main() -> int:
@@ -125,7 +146,21 @@ def main() -> int:
         if row["status"].startswith("已下载") and row["pdf_path"] and not Path(str(row["pdf_path"])).exists()
     ]
 
+    readable_failures, readable_count = [], 0
+    if args.check_readable:
+        paths = [target_dir / name for names in scoped_seq_files.values() for name in names]
+        readable_failures, readable_count = check_readability(paths)
+    invalid_names = set(bad_headers + zero_byte_files + [item["file"] for item in readable_failures])
+    repair_sequences = sorted(set(missing_downloaded) | {
+        seq for seq, names in scoped_seq_files.items() if any(name in invalid_names for name in names)
+    })
+
     summary = {
+        "readability_checked": args.check_readable,
+        "readability_checked_count": readable_count,
+        "unreadable_pdfs": readable_failures,
+        "repair_pdf_sequences": repair_sequences,
+        "readability_limit": "Basic page structure only; not full content integrity or bibliographic verification",
         "queue": str(queue),
         "target_dir": str(target_dir),
         "queue_rows_in_scope": len(rows),

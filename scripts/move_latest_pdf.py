@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Move the newest matching PDF from Downloads into a CNKI target directory."""
+"""Move an explicitly identified PDF into a CNKI target directory."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import time
+import tempfile
 from pathlib import Path
 
 
@@ -18,7 +19,7 @@ PDF_HEADER = b"%PDF-"
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--downloads", default=str(Path.home() / "Downloads"), help="Downloads directory")
+    parser.add_argument("--source", required=True, help="Exact source PDF attributed to this verified download; never infer from newest timestamp")
     parser.add_argument("--target-dir", required=True, help="Destination PDF directory")
     parser.add_argument("--seq", required=True, type=int)
     parser.add_argument("--seq-width", type=int, default=4, help="Zero-padding width for the queue sequence")
@@ -47,42 +48,34 @@ def has_pdf_header(path: Path) -> bool:
         return file.read(len(PDF_HEADER)) == PDF_HEADER
 
 
-def matching_candidates(downloads: Path, needles: list[str]) -> list[Path]:
-    candidates = sorted(downloads.glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for needle in needles:
-        candidates = [p for p in candidates if needle in p.name]
-    return candidates
-
-
-def wait_for_stable_pdf(downloads: Path, needles: list[str], timeout: float, interval: float) -> Path:
+def wait_for_stable_pdf(source: Path, needles: list[str], timeout: float, interval: float) -> Path:
+    if source.suffix.lower() != ".pdf" or any(needle not in source.name for needle in needles):
+        raise ValueError("Explicit source must be a PDF and match every --must-contain filter")
     deadline = time.monotonic() + max(timeout, 0.0)
-    last_candidate: Path | None = None
-    last_size: int | None = None
-    stable_checks = 0
-
+    last_state = None
     while True:
-        candidates = matching_candidates(downloads, needles)
-        if candidates:
-            candidate = candidates[0]
-            size = candidate.stat().st_size
-            if candidate == last_candidate and size == last_size and size > 0:
-                stable_checks += 1
-            else:
-                last_candidate = candidate
-                last_size = size
-                stable_checks = 1
-
-            if stable_checks >= 2:
-                if not has_pdf_header(candidate):
-                    raise ValueError(f"Newest matching file is not a PDF: {candidate}")
-                return candidate
-
+        if source.is_file():
+            stat = source.stat()
+            state = (stat.st_size, stat.st_mtime_ns)
+            if state == last_state and stat.st_size > 0:
+                return source
+            last_state = state
+        else:
+            last_state = None
         if time.monotonic() >= deadline:
-            if candidates:
-                raise TimeoutError(f"Matching PDF did not become stable: {candidates[0]}")
-            raise FileNotFoundError("No matching PDF found in Downloads")
-
+            raise TimeoutError(f"Explicit source PDF did not become stable: {source}")
         time.sleep(max(interval, 0.1))
+
+
+def destination_path(target_dir: Path, name: str) -> Path:
+    if not name or any(ch in INVALID_CHARS for ch in name) or name in {".", ".."}:
+        raise ValueError("Destination name must be a filename without paths or Windows-invalid characters")
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    dest = (target_dir / name).resolve()
+    if dest.parent != target_dir:
+        raise ValueError("Destination must remain directly inside target directory")
+    return dest
 
 
 def same_volume(source: Path, dest: Path) -> bool:
@@ -90,16 +83,37 @@ def same_volume(source: Path, dest: Path) -> bool:
 
 
 def move_verified(source: Path, dest: Path, overwrite: bool) -> dict[str, object]:
+    if source.resolve() == dest.resolve() or (dest.exists() and source.samefile(dest)):
+        raise ValueError("Source and destination must differ")
     source_size = source.stat().st_size
     if source_size <= 0:
         raise ValueError(f"Source PDF is empty: {source}")
     if not has_pdf_header(source):
         raise ValueError(f"Source file is not a PDF: {source}")
 
+    if overwrite:
+        # Repairs keep the old target until a basic checked copy is ready.
+        fd, temp_name = tempfile.mkstemp(prefix=".cnki-", suffix=".tmp", dir=dest.parent)
+        staged = Path(temp_name)
+        os.close(fd)
+        try:
+            shutil.copy2(source, staged)
+            if staged.stat().st_size != source_size or not has_pdf_header(staged):
+                raise IOError(f"Copied PDF failed verification: {dest}")
+            os.replace(staged, dest)
+        finally:
+            staged.unlink(missing_ok=True)
+        try:
+            source.unlink()
+        except OSError as exc:
+            raise OSError(
+                f"Destination replaced and verified, but source removal failed; "
+                f"both copies remain: source={source}, destination={dest}"
+            ) from exc
+        return {"method": "copy-verify-replace-unlink", "bytes": source_size}
+
     if dest.exists():
-        if not overwrite:
-            raise FileExistsError(dest)
-        dest.unlink()
+        raise FileExistsError(dest)
 
     if same_volume(source, dest):
         shutil.move(str(source), str(dest))
@@ -112,20 +126,13 @@ def move_verified(source: Path, dest: Path, overwrite: bool) -> dict[str, object
         source.unlink()
         method = "copy-verify-unlink"
 
-    if dest.stat().st_size != source_size or not has_pdf_header(dest):
-        raise IOError(f"Destination PDF failed verification: {dest}")
-    return {"method": method, "bytes": dest.stat().st_size}
+    return {"method": method, "bytes": source_size}
 
 
 def main() -> int:
     args = parse_args()
-    downloads = Path(args.downloads).expanduser().resolve()
+    source = Path(args.source).expanduser().resolve()
     target_dir = Path(args.target_dir).expanduser().resolve()
-    if not downloads.exists():
-        raise FileNotFoundError(downloads)
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    source = wait_for_stable_pdf(downloads, args.must_contain, args.wait, args.interval)
     if args.seq_width < 1:
         raise ValueError("--seq-width must be positive")
     seq_part = f"{args.seq:0{args.seq_width}d}"
@@ -145,9 +152,11 @@ def main() -> int:
             sanitize_filename_part(args.title),
         ]
     dest_name = args.dest_name or "_".join(default_parts) + ".pdf"
-    if not dest_name.lower().endswith(".pdf"):
-        dest_name += ".pdf"
-    dest = target_dir / dest_name
+    dest = destination_path(target_dir, dest_name)
+    if source == dest:
+        raise ValueError("Source and destination must differ")
+    source = wait_for_stable_pdf(source, args.must_contain, args.wait, args.interval)
+    target_dir.mkdir(parents=True, exist_ok=True)
     result = move_verified(source, dest, args.overwrite)
     # Keep stdout ASCII-safe for Windows PowerShell pipelines; paths remain Unicode after JSON parsing.
     print(json.dumps({"source": str(source), "dest": str(dest), **result}, ensure_ascii=True))
